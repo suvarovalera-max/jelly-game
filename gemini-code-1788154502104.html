@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Желейное Рушилово</title>
+    <!-- Подключаем физический движок Matter.js и сетевую библиотеку PeerJS -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.19.0/matter.min.js"></script>
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+        body { background: #1a1a1a; color: #fff; font-family: sans-serif; overflow: hidden; touch-action: none; }
+        #ui { position: absolute; top: 10px; left: 10px; z-index: 10; background: rgba(0,0,0,0.7); padding: 15px; border-radius: 8px; }
+        input, button { padding: 8px 12px; margin: 5px 0; font-size: 16px; border-radius: 4px; border: none; }
+        button { background: #ff4757; color: white; font-weight: bold; cursor: pointer; }
+        button:active { background: #ff6b81; }
+        canvas { display: block; width: 100vw; height: 100vh; }
+    </style>
+</head>
+<body>
+
+<div id="ui">
+    <h3>Мультиплеер (один Wi-Fi)</h3>
+    <button onclick="createRoom()">Создать комнату</button>
+    <br>
+    <input type="text" id="join-id" placeholder="Код комнаты" maxlength="4">
+    <button onclick="joinRoom()">Подключиться</button>
+    <div id="status">Статус: Оффлайн</div>
+</div>
+
+<canvas id="world"></canvas>
+
+<script>
+// --- Физика (Matter.js) ---
+const Engine = Matter.Engine,
+      Render = Matter.Render,
+      Runner = Matter.Runner,
+      Bodies = Matter.Bodies,
+      Body = Matter.Body,
+      Composite = Matter.Composite,
+      Constraint = Matter.Constraint,
+      Composites = Matter.Composites;
+
+const engine = Engine.create();
+const canvas = document.getElementById('world');
+const render = Render.create({
+    canvas: canvas,
+    engine: engine,
+    options: {
+        width: window.innerWidth,
+        height: window.innerHeight,
+        wireframes: false, // Включаем цветную заливку
+        background: '#2f3542'
+    }
+});
+
+Render.run(render);
+const runner = Runner.create();
+Runner.run(runner, engine);
+
+// Стены и пол
+const walls = [
+    Bodies.rectangle(window.innerWidth / 2, window.innerHeight + 30, window.innerWidth, 100, { isStatic: true }),
+    Bodies.rectangle(-30, window.innerHeight / 2, 100, window.innerHeight, { isStatic: true }),
+    Bodies.rectangle(window.innerWidth + 30, window.innerHeight / 2, 100, window.innerHeight, { isStatic: true })
+];
+Composite.add(engine.world, walls);
+
+// Функция создания «желейного» разрушаемого объекта
+function createJellyBlock(x, y, color) {
+    const rows = 4, cols = 4, particleRadius = 8;
+    
+    // Создаем сетку из маленьких кругов
+    const softBody = Composites.stack(x, y, cols, rows, 0, 0, (px, py) => {
+        return Bodies.circle(px, py, particleRadius, {
+            render: { fillStyle: color },
+            restitution: 0.8, // Прыгучесть
+            friction: 0.05
+        });
+    });
+
+    // Соединяем их пружинами (Constraint), создавая эффект мягкого тела
+    Composites.mesh(softBody, cols, rows, false, {
+        stiffness: 0.2, // Упругость желе
+        render: { strokeStyle: color, lineWidth: 2 }
+    });
+
+    // Добавляем эффект разрушения: при сильном ударе связки лопаются
+    softBody.constraints.forEach(constraint => {
+        constraint.render.type = 'line';
+    });
+
+    Composite.add(engine.world, softBody);
+}
+
+// Слушатель сильных столкновений для "разрушения" (разрыва связей)
+Matter.Events.on(engine, 'collisionStart', (event) => {
+    event.pairs.forEach(pair => {
+        const speedA = VectorLength(pair.bodyA.velocity);
+        const speedB = VectorLength(pair.bodyB.velocity);
+        
+        // Если скорость столкновения высокая — находим и удаляем ближашие связки (разрушение)
+        if (speedA > 8 || speedB > 8) {
+            const allConstraints = Composite.allConstraints(engine.world);
+            allConstraints.forEach(c => {
+                if (c.bodyA === pair.bodyA || c.bodyB === pair.bodyA || 
+                    c.bodyA === pair.bodyB || c.bodyB === pair.bodyB) {
+                    if (Math.random() > 0.4) { // Разрушение с вероятностью
+                        Composite.remove(engine.world, c);
+                    }
+                }
+            });
+        }
+    });
+});
+
+function VectorLength(v) { return Math.sqrt(v.x * v.x + v.y * v.y); }
+
+// --- Сетевая часть (PeerJS) ---
+let peer = null;
+let conn = null;
+const statusEl = document.getElementById('status');
+
+function initPeer(id = null) {
+    peer = id ? new Peer(id) : new Peer();
+    
+    peer.on('open', (peerId) => {
+        statusEl.innerText = 'Ваш код: ' + peerId;
+    });
+
+    peer.on('connection', (c) => {
+        conn = c;
+        setupConnection();
+        statusEl.innerText = 'Игрок подключился!';
+    });
+}
+
+function createRoom() {
+    // Генерируем короткий 4-значный ID
+    const randomCode = Math.floor(1000 + Math.random() * 9000).toString();
+    initPeer(randomCode);
+}
+
+function joinRoom() {
+    const code = document.getElementById('join-id').value;
+    if (!code) return alert('Введите код!');
+    
+    peer = new Peer();
+    peer.on('open', () => {
+        conn = peer.connect(code);
+        setupConnection();
+    });
+}
+
+function setupConnection() {
+    conn.on('open', () => {
+        statusEl.innerText = 'Подключено к игре!';
+    });
+
+    // Получение данных о спавне желе от другого игрока
+    conn.on('data', (data) => {
+        if (data.type === 'spawn') {
+            createJellyBlock(data.x, data.y, '#575fcf');
+        }
+    });
+}
+
+// --- Обработка нажатий / кликов ---
+window.addEventListener('pointerdown', (e) => {
+    // Игнорируем клики по меню UI
+    if (e.target.closest('#ui')) return;
+
+    const x = e.clientX;
+    const y = e.clientY;
+
+    // Спавним своё желе (зеленое)
+    createJellyBlock(x, y, '#0be881');
+
+    // Отправляем координаты второму игроку
+    if (conn && conn.open) {
+        conn.send({ type: 'spawn', x: x, y: y });
+    }
+});
+</script>
+</body>
+</html>
